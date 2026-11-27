@@ -2,17 +2,24 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
+	"net"
 	"net/url"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
+	"github.com/go-acme/lego/v5/acme"
+	"github.com/go-acme/lego/v5/acme/api"
+	"github.com/tisba/fritz-tls/internal/acmeclient"
+	"github.com/tisba/fritz-tls/internal/bundle"
+	"github.com/tisba/fritz-tls/internal/fileutil"
 	"github.com/tisba/fritz-tls/internal/fritzbox"
 	"github.com/tisba/fritz-tls/internal/fritzutils"
 )
@@ -33,20 +40,25 @@ type configOptions struct {
 	adminPasswordCmd  string
 	insecure          bool
 	verificationURL   *url.URL
+	caRoots           *x509.CertPool
 
-	fullchain         string
-	privatekey        string
-	bundle            string
-	certificateBundle io.Reader
+	fullchain  string
+	privatekey string
+	bundle     string
 
-	useAcme         bool
-	acmeServer      string
-	saveCert        bool
-	domain          string
-	email           string
-	dnsProviderName string
-	dnsResolver     string
-	forceRenew      bool
+	useAcme            bool
+	acmeServer         string
+	acmeProfile        string
+	saveCert           bool
+	domain             string
+	email              string
+	dnsProviderName    string
+	dnsResolver        string
+	forceRenew         bool
+	timeout            time.Duration
+	accountStoragePath string
+
+	dnsDisableRNS, dnsDisableANS bool
 
 	version bool
 }
@@ -54,17 +66,196 @@ type configOptions struct {
 func main() {
 	config := setupConfiguration()
 
-	unexpired, validDomain, expiry := fritzutils.CheckCertValidity(config.verificationURL, config.domain, 30*24*time.Hour)
-	if unexpired && validDomain {
-		log.Printf("Current certificate still valid for %s until %s\n", config.domain, expiry.Format(time.RFC850))
-
-		if !config.forceRenew {
-			os.Exit(0)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	finished := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			// Restore default signal handling so a second Ctrl+C kills immediately,
+			// lego's DNS propagation wait does not react to context cancellation.
+			stop()
+			log.Print("Interrupted, cleaning up; press Ctrl+C again to abort")
+		case <-finished:
 		}
-	} else if (!unexpired || !validDomain) && !config.insecure {
-		log.Fatalf("Current certificate for %s is not valid (anymore), please use --insecure if you want to proceed.", config.verificationURL)
+	}()
+
+	err := run(ctx, config)
+	close(finished)
+	stop()
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context, config configOptions) error {
+	if config.authcheck {
+		return checkAuth(config)
 	}
 
+	b, err := certificateToDeploy(ctx, config)
+	if err != nil || b == nil {
+		return err
+	}
+
+	return deploy(ctx, config, b)
+}
+
+func checkAuth(config configOptions) error {
+	setupAdminPassword(&config)
+	fritz := &fritzbox.FritzBox{
+		Host:            config.host,
+		User:            config.user,
+		Insecure:        config.insecure,
+		Domain:          config.domain,
+		VerificationURL: config.verificationURL,
+	}
+
+	// Login into FRITZ!box
+	err := fritz.PerformLogin(config.adminPassword)
+	if err != nil {
+		return err
+	}
+
+	log.Println("Login successful!")
+
+	sessionOk, err := fritz.CheckSession()
+	if err != nil {
+		return err
+	}
+	if !sessionOk {
+		return errors.New("login did work, but could not verify session")
+	}
+	return nil
+}
+
+func certificateToDeploy(ctx context.Context, config configOptions) (*bundle.Bundle, error) {
+	if !config.useAcme {
+		return bundle.Load(config.fullchain, config.privatekey, config.bundle)
+	}
+
+	served, err := fritzutils.FetchServedCert(ctx, dialAddr(config.verificationURL), config.domain, config.timeout, config.caRoots)
+	if err != nil {
+		return nil, err
+	}
+
+	client, err := acmeclient.New(ctx, acmeclient.Options{
+		DirURL:             config.acmeServer,
+		Email:              config.email,
+		AccountStoragePath: config.accountStoragePath,
+		DNSProvider:        config.dnsProviderName,
+		DNSResolver:        config.dnsResolver,
+		ACMEProfile:        config.acmeProfile,
+		DisableRNS:         config.dnsDisableRNS,
+		DisableANS:         config.dnsDisableANS,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	d := decideRenewal(ctx, client, served, config.forceRenew)
+
+	log.Print(d.Reason)
+
+	if !d.Renew {
+		return nil, nil
+	}
+
+	b, err := client.Obtain(ctx, config.domain, d.Replaces)
+	if e, ok := errors.AsType[*acme.AlreadyReplacedError](err); ok && d.Replaces != "" {
+		log.Printf("CA reports the previous certificate as already replaced (%v), retrying without replaces", e)
+		b, err = client.Obtain(ctx, config.domain, "")
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if err := b.Leaf.VerifyHostname(config.domain); err != nil {
+		return nil, fmt.Errorf("new certificate does not match %s: %w", config.domain, err)
+	}
+	log.Printf("New certificate expires at %s", b.Leaf.NotAfter)
+
+	if config.saveCert {
+		if err := fileutil.WriteAtomic(fmt.Sprintf("%s.pem", config.domain), b.PEM, 0o600); err != nil {
+			return nil, err
+		}
+	}
+
+	return b, nil
+}
+
+func dialAddr(u *url.URL) string {
+	if u.Port() != "" {
+		return u.Host
+	}
+	return net.JoinHostPort(u.Hostname(), "443")
+}
+
+type decision struct {
+	Renew    bool
+	Reason   string
+	Replaces string
+}
+
+func decideRenewal(ctx context.Context, client *acmeclient.Client, served *fritzutils.Served, forceRenew bool) decision {
+	if forceRenew {
+		return decision{
+			Renew:    true,
+			Reason:   "Renewing because --force-renew was used",
+			Replaces: "",
+		}
+	}
+
+	if served.VerifyError != nil {
+		return decision{
+			Renew:    true,
+			Reason:   fmt.Sprintf("Renewing because certificate couldn't be verified: %v", served.VerifyError),
+			Replaces: "",
+		}
+	}
+
+	leaf := served.Leaf
+	info, err := client.RenewalInfo(ctx, leaf)
+	if err != nil {
+
+		lifetime := leaf.NotAfter.Sub(leaf.NotBefore)
+		remaining := time.Until(leaf.NotAfter)
+		renew := remaining < lifetime/3
+		reason := ""
+
+		if renew {
+			reason = fmt.Sprintf("ACME renewal information couldn't be retrieved: %v; Renewing because certificate expires in less than a third of its lifetime.", err)
+		} else {
+			reason = fmt.Sprintf("ACME renewal information couldn't be retrieved: %v; Certificate is still valid for more than a third of its lifetime.", err)
+		}
+
+		return decision{
+			Renew:    renew,
+			Reason:   reason,
+			Replaces: "",
+		}
+	}
+	replaces, _ := api.MakeARICertID(served.Leaf)
+	if info.ShouldRenewAt(time.Now(), 0) != nil {
+		reason := "ACME renewal information advised renewing."
+		if info.ExplanationURL != "" {
+			reason = fmt.Sprintf("%s; The CA provided the following explanation URL: %s", reason, info.ExplanationURL)
+		}
+		return decision{
+			Renew:    true,
+			Reason:   reason,
+			Replaces: replaces,
+		}
+	} else {
+		reason := fmt.Sprintf("Certificate is still valid until %s. ARI window starts at %s.", served.Expiry(), info.SuggestedWindow.Start)
+		return decision{
+			Renew:    false,
+			Reason:   reason,
+			Replaces: replaces,
+		}
+	}
+}
+
+func deploy(ctx context.Context, config configOptions, b *bundle.Bundle) error {
 	setupAdminPassword(&config)
 
 	fritz := &fritzbox.FritzBox{
@@ -78,131 +269,67 @@ func main() {
 	// Login into FRITZ!box
 	err := fritz.PerformLogin(config.adminPassword)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-
 	log.Println("Login successful!")
 
-	if config.authcheck {
-		sessionOk, err := fritz.CheckSession()
-		if err != nil {
-			log.Fatal(err)
-		}
-		if sessionOk {
-			os.Exit(0)
-		} else {
-			log.Fatal("Login did work, but could not verify session!")
-		}
-	}
-
-	// Have we been ask to get a certificate from Let's Encrypt?
-	if config.useAcme {
-		// acquire certificate
-		cert, err := getCertificate(config.acmeServer, config.domain, config.email, config.dnsProviderName, config.dnsResolver)
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		// save certificate and private key to disk if requested
-		if config.saveCert {
-			err := os.WriteFile(config.domain+"-key.pem", cert.PrivateKey, 0644)
-			if err != nil {
-				log.Fatal(err)
-			}
-
-			err = os.WriteFile(config.domain+"-cert.pem", cert.Certificate, 0644)
-			if err != nil {
-				log.Fatal(err)
-			}
-		}
-
-		config.certificateBundle = io.MultiReader(bytes.NewReader(cert.Certificate), bytes.NewReader(cert.PrivateKey))
-	}
-
-	sessionOk, err := fritz.CheckSession()
+	ok, response, err := fritz.UploadCertificate(bytes.NewReader(b.PEM))
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
-	if !sessionOk {
-		log.Println("Session expired, re-authenticating...")
-		err := fritz.PerformLogin(config.adminPassword)
-		if err != nil {
-			log.Fatal(err)
-		}
+	if !ok {
+		return fmt.Errorf("FRITZ!Box rejected the certificate: %s", response)
 	}
 
-	// Upload certificate and private key
-	status, response, err := fritz.UploadCertificate(config.certificateBundle)
+	log.Println("TLS certificate upload successful!")
+
+	err = verifyCertificate(ctx, config, b.Leaf)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-
-	if status {
-		log.Println("TLS certificate upload successful!")
-
-		suc, err := fritz.VerifyCertificate()
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		if suc {
-			log.Println("TLS certificate installation verified!")
-		}
-	} else {
-		log.Fatalf("TLS certificate upload not successful, check response: %s\n", response)
-	}
+	log.Println("TLS certificate successfully verified!")
+	return nil
 }
 
-func setupAdminPassword(config *configOptions) {
-	if config.adminPassword == "" {
-		config.adminPassword = os.Getenv("FRITZTLS_ADMIN_PASS")
-	}
-
-	// password from file?
-	if config.adminPassword == "" {
-		if config.adminPasswordFile == "" {
-			config.adminPasswordFile = os.Getenv("FRITZTLS_ADMIN_PASS_FILE")
+func verifyCertificate(ctx context.Context, config configOptions, cert *x509.Certificate) error {
+	var lastErr error
+	for attempt := range 5 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Second):
+			}
 		}
-
-		config.adminPassword = fritzutils.GetPasswdFromFile(config.adminPasswordFile)
-	}
-
-	// password from command?
-	if config.adminPassword == "" {
-		if config.adminPasswordCmd == "" {
-			config.adminPasswordCmd = os.Getenv("FRITZTLS_ADMIN_PASS_COMMAND")
+		served, err := fritzutils.FetchServedCert(ctx, dialAddr(config.verificationURL), config.domain, config.timeout, config.caRoots)
+		switch {
+		case err != nil:
+			lastErr = err
+		case served.VerifyError != nil:
+			lastErr = fmt.Errorf("served certificate does not verify: %w", served.VerifyError)
+		case !served.Leaf.Equal(cert):
+			lastErr = fmt.Errorf("FRITZ!Box serves serial %s (expires %s), expected %s",
+				served.Leaf.SerialNumber, served.Leaf.NotAfter, cert.SerialNumber)
+		default:
+			return nil
 		}
-
-		config.adminPassword = fritzutils.GetPasswdFromCommand(config.adminPasswordCmd)
 	}
-
-	// ask for password
-	if config.adminPassword == "" {
-		if config.user != "" {
-			fmt.Printf("FRITZ!Box Admin Password for %s as %s (will be masked): ", config.host, config.user)
-		} else {
-			fmt.Printf("FRITZ!Box Admin Password for %s (will be masked): ", config.host)
-		}
-
-		config.adminPassword = fritzutils.GetPasswdFromStdin()
-	}
-
-	// now we must have a password set, or we have to give up
-	if config.adminPassword == "" {
-		log.Fatal("FRITZ!Box admin password required!")
-	}
+	return lastErr
 }
 
 func setupConfiguration() (config configOptions) {
 	var manualCert bool
 	var verificationHost string
+	var caRootsPath string
 
 	flag.StringVar(&config.host, "host", "http://fritz.box", "FRITZ!Box host")
 	flag.StringVar(&config.adminPassword, "password", "", "FRITZ!Box admin password")
 	flag.StringVar(&config.adminPasswordFile, "password-file", "", "File containing FRITZ!Box admin password")
 	flag.StringVar(&config.adminPasswordCmd, "password-command", "", "Command to obtain FRITZ!Box admin password")
 	flag.BoolVar(&config.insecure, "insecure", false, "If host is https:// allow insecure/invalid TLS certificates")
+	flag.DurationVar(&config.timeout, "timeout", 10*time.Second, "Timeout for fetching the certificate from the FRITZ!Box")
+	flag.StringVar(&caRootsPath, "ca-roots", "", "Custom CA Roots bundle, e.g. when using Let's Encrypt staging")
 
 	flag.BoolVar(&manualCert, "manual", false, "Provide certificate manually")
 
@@ -210,13 +337,17 @@ func setupConfiguration() (config configOptions) {
 
 	// ACME-mode
 	flag.StringVar(&config.acmeServer, "acme-server", "https://acme-v02.api.letsencrypt.org/directory", "Server URL of ACME")
+	flag.StringVar(&config.acmeProfile, "acme-profile", "", "ACME Profile to use")
 	flag.StringVar(&config.dnsProviderName, "dns-provider", "manual", "name of DNS provider to use")
 	flag.BoolVar(&config.saveCert, "save", false, "Save requested certificate and private key to disk")
 	flag.StringVar(&config.domain, "domain", "", "Desired FQDN of your FRITZ!Box")
 	flag.StringVar(&config.email, "email", "", "Mail address to use for registration at Let's Encrypt")
 	flag.StringVar(&config.dnsResolver, "dns-resolver", "", "Resolver to use for recursive DNS queries, supported format: host:port; defaults to system resolver")
 	flag.StringVar(&verificationHost, "verification-url", "", "URL to use for certificate validation (defaults to 'host')")
-	flag.BoolVar(&config.forceRenew, "force-renew", false, "Forces renewal even if current certificate is still valid for at least 30 days")
+	flag.BoolVar(&config.forceRenew, "force-renew", false, "Forces renewal even if current certificate is still valid for more than a third of its lifetime")
+	flag.StringVar(&config.accountStoragePath, "account-storage-path", "", "Path to store persistent account keys")
+	flag.BoolVar(&config.dnsDisableANS, "dns-propagation-disable-ans", false, "Skip the TXT record check against the zone's authoritative nameservers")
+	flag.BoolVar(&config.dnsDisableRNS, "dns-propagation-disable-rns", false, "Skip the TXT record check against recursive nameservers (system resolver or --dns-resolver)")
 
 	// manual mode
 	flag.StringVar(&config.fullchain, "fullchain", "", "path to full certificate chain")
@@ -261,17 +392,8 @@ func setupConfiguration() (config configOptions) {
 			log.Fatal("--bundle, --fullchain and --key only work with --manual!")
 		}
 	} else {
-		if config.bundle != "" {
-			config.certificateBundle = fritzutils.ReaderFromFile(config.bundle)
-		} else {
-			if config.fullchain == "" || config.privatekey == "" {
-				log.Fatal("--fullchain and --key are both required, unless --bundle is used!")
-			}
-
-			config.certificateBundle, err = buildCertificateBundle(config.fullchain, config.privatekey)
-			if err != nil {
-				log.Fatal(err)
-			}
+		if config.bundle == "" && (config.fullchain == "" || config.privatekey == "") {
+			log.Fatal("--fullchain and --key are both required, unless --bundle is used!")
 		}
 	}
 
@@ -301,82 +423,68 @@ func setupConfiguration() (config configOptions) {
 		}
 	}
 
+	config.caRoots, err = rootPool(caRootsPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	return config
 }
 
-// buildCertificateBundle loads and parses the fullchain and private key files,
-// ensuring they are syntactically valid PEM-formatted certificate and private key.
-// It returns an io.Reader that can be assigned to config.certificateBundle.
-func buildCertificateBundle(fullchainPath, privatekeyPath string) (io.Reader, error) {
-	// Load fullchain file
-	fullchainData, err := os.ReadFile(fullchainPath)
+func rootPool(path string) (*x509.CertPool, error) {
+	pool, err := x509.SystemCertPool()
 	if err != nil {
 		return nil, err
 	}
-
-	// Load private key file
-	privatekeyData, err := os.ReadFile(privatekeyPath)
+	if path == "" {
+		return pool, nil
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading CA roots: %w", err)
+	}
+	if !pool.AppendCertsFromPEM(data) {
+		return nil, fmt.Errorf("no certificates found in %s", path)
+	}
+	return pool, nil
+}
+
+func setupAdminPassword(config *configOptions) {
+	if config.adminPassword == "" {
+		config.adminPassword = os.Getenv("FRITZTLS_ADMIN_PASS")
 	}
 
-	var certs []*x509.Certificate
-	for {
-		var block *pem.Block
-		block, fullchainData = pem.Decode(fullchainData)
-		if block == nil {
-			break
+	// password from file?
+	if config.adminPassword == "" {
+		if config.adminPasswordFile == "" {
+			config.adminPasswordFile = os.Getenv("FRITZTLS_ADMIN_PASS_FILE")
 		}
-		if block.Type != "CERTIFICATE" {
-			log.Printf("Skipping non-certificate PEM block (%s) in %s\n", block.Type, fullchainPath)
-			continue
+
+		config.adminPassword = fritzutils.GetPasswdFromFile(config.adminPasswordFile)
+	}
+
+	// password from command?
+	if config.adminPassword == "" {
+		if config.adminPasswordCmd == "" {
+			config.adminPasswordCmd = os.Getenv("FRITZTLS_ADMIN_PASS_COMMAND")
 		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, err
+
+		config.adminPassword = fritzutils.GetPasswdFromCommand(config.adminPasswordCmd)
+	}
+
+	// ask for password
+	if config.adminPassword == "" {
+		if config.user != "" {
+			fmt.Printf("FRITZ!Box Admin Password for %s as %s (will be masked): ", config.host, config.user)
+		} else {
+			fmt.Printf("FRITZ!Box Admin Password for %s (will be masked): ", config.host)
 		}
-		certs = append(certs, cert)
+
+		config.adminPassword = fritzutils.GetPasswdFromStdin()
 	}
 
-	if len(certs) == 0 {
-		return nil, errors.New("no valid certificates found in fullchain")
+	// now we must have a password set, or we have to give up
+	if config.adminPassword == "" {
+		log.Fatal("FRITZ!Box admin password required!")
 	}
-
-	// Parse private key PEM privateKeyBlock
-	privateKeyBlock, _ := pem.Decode(privatekeyData)
-	if privateKeyBlock == nil {
-		return nil, errors.New("failed to decode private key PEM block")
-	}
-
-	_, err = x509.ParsePKCS8PrivateKey(privateKeyBlock.Bytes)
-	if err != nil {
-		_, err = x509.ParsePKCS1PrivateKey(privateKeyBlock.Bytes)
-		if err != nil {
-			_, err = x509.ParseECPrivateKey(privateKeyBlock.Bytes)
-			if err != nil {
-				return nil, errors.New("failed to parse private key")
-			}
-		}
-	}
-
-	// now encode the private key and certificates again
-
-	outputPEM := new(bytes.Buffer)
-
-	err = pem.Encode(outputPEM, privateKeyBlock)
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode private key to PEM: %w", err)
-	}
-
-	for _, cert := range certs {
-		err := pem.Encode(outputPEM, &pem.Block{
-			Type:  "CERTIFICATE",
-			Bytes: cert.Raw,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode certificate to PEM: %w", err)
-		}
-	}
-
-	return io.Reader(outputPEM), nil
 }

@@ -1,17 +1,16 @@
 package fritzutils
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
 	"log"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/howeyc/gopass"
@@ -72,40 +71,43 @@ func ReaderFromFile(path string) io.Reader {
 	return reader
 }
 
-func CheckCertValidity(url *url.URL, domain string, minValidity time.Duration) (bool, bool, time.Time) {
-	host, port, err := net.SplitHostPort(url.Host)
-	if err != nil {
-		host = url.Host
-		port = "443"
+type Served struct {
+	Leaf        *x509.Certificate
+	Chain       []*x509.Certificate
+	VerifyError error
+}
+
+func (s *Served) Expiry() time.Time {
+	if s.Chain == nil {
+		return s.Leaf.NotAfter
 	}
 
-	log.Printf("Checking certificate validity of domain %s via %s\n", domain, url)
-
-	conn, err := tls.Dial("tcp", host+":"+port, &tls.Config{InsecureSkipVerify: true, ServerName: domain})
-	if err != nil {
-		if errors.Is(err, syscall.ECONNREFUSED) {
-			log.Fatal(err)
-		} else {
-			panic("Server doesn't support SSL certificate err: " + err.Error())
+	expiry := s.Chain[0].NotAfter
+	for _, c := range s.Chain[1:] {
+		if c.NotAfter.Before(expiry) {
+			expiry = c.NotAfter
 		}
 	}
+	return expiry
+}
+
+func FetchServedCert(ctx context.Context, addr, domain string, timeout time.Duration, pool *x509.CertPool) (*Served, error) {
+	d := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: timeout},
+		Config:    &tls.Config{ServerName: domain, RootCAs: pool},
+	}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+
+	if e, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return &Served{Leaf: e.UnverifiedCertificates[0], VerifyError: e}, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
 	defer conn.Close() // nolint: errcheck
 
-	// this is taken from an example at https://pkg.go.dev/crypto/tls#Config
-	cs := conn.ConnectionState()
-	opts := x509.VerifyOptions{
-		DNSName:       cs.ServerName,
-		Intermediates: x509.NewCertPool(),
-	}
-	for _, cert := range cs.PeerCertificates[1:] {
-		opts.Intermediates.AddCert(cert)
-	}
-	_, err = cs.PeerCertificates[0].Verify(opts)
-	if err != nil {
-		return false, false, time.Time{}
-	}
-
-	expiry := conn.ConnectionState().PeerCertificates[0].NotAfter
-
-	return expiry.After(time.Now().Add(minValidity)), true, expiry
+	chain := conn.(*tls.Conn).ConnectionState().VerifiedChains[0]
+	return &Served{Leaf: chain[0], Chain: chain}, nil
 }
