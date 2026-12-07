@@ -157,7 +157,7 @@ func (c *Client) Obtain(ctx context.Context, domain, replaces string) (*bundle.B
 	request := certificate.ObtainRequest{
 		Domains:        []string{domain},
 		Bundle:         true,
-		KeyType:        "RSA2048",
+		KeyType:        "RSA3072",
 		ReplacesCertID: replaces,
 		Profile:        c.options.ACMEProfile,
 	}
